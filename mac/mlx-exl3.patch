@@ -1,0 +1,451 @@
+diff --git a/src/mlx_exl3/kernels.py b/src/mlx_exl3/kernels.py
+index 74800f7a9d0553eac35c9c88ae8b01b7801d4053..510088700bbd255b9a39df0710faa166c469bec1 100644
+--- a/src/mlx_exl3/kernels.py
++++ b/src/mlx_exl3/kernels.py
+@@ -179,7 +179,18 @@ inline void exl3_extract_w8_dev(
+     Exl3LanePlan p,
+     thread uint32_t w[8]
+ ) {
+-    if (IS_HALF) {
++    if (IS_HALF && BITS == 1) {
++        // 1.50 bpw: all 8 windows span 27 bits <= 32 -> single funnel shift & 2 word loads!
++        uint32_t t0 = funnel_left_32(words[p.wi0], words[p.wi1], p.o0);
++        w[0] = t0 >> 16;
++        w[1] = (t0 >> 14) & 0xFFFFu;
++        w[2] = (t0 >> 13) & 0xFFFFu;
++        w[3] = (t0 >> 11) & 0xFFFFu;
++        w[4] = (t0 >> 10) & 0xFFFFu;
++        w[5] = (t0 >> 8)  & 0xFFFFu;
++        w[6] = (t0 >> 7)  & 0xFFFFu;
++        w[7] = (t0 >> 5)  & 0xFFFFu;
++    } else if (IS_HALF) {
+         // 4 windows per group span 18 + 3*BITS <= 27 bits -> single uint32 per group!
+         uint32_t t0 = funnel_left_32(words[p.wi0], words[p.wi1], p.o0);
+         uint32_t t1 = funnel_left_32(words[p.wi2], words[p.wi3], p.o4);
+@@ -1309,9 +1320,9 @@ def exl3_gemv_post_had(
+ 
+     trellis_u32 = mx.contiguous(trellis).view(mx.uint32)
+ 
+-    # Multi-row GEMV (M=2..4): decodes each EXL3 weight ONCE in registers across all M rows (~2.5x faster!)
+-    if block_major and 2 <= rows <= 4:
+-        k_par = 2 if (n_blocks <= 32 and k_tiles >= 16 and k_tiles % 2 == 0) else 1
++    # Multi-row GEMV (M=2..8): decodes each EXL3 weight ONCE in registers across all M rows (~2.5-5x faster!)
++    if block_major and 2 <= rows <= 8:
++        k_par = 2 if (rows <= 4 and n_blocks <= 32 and k_tiles >= 16 and k_tiles % 2 == 0) else 1
+         u_step = 2 if k_tiles % (2 * k_par) == 0 else 1
+         tg_threads = 256 * k_par
+         mr_inputs = [x2d, trellis_u32, mx.contiguous(svh)]
+@@ -1912,6 +1923,7 @@ def exl3_moe_gemv_post_had(
+     if block_major and dedup_plan is not None:
+         uniq_expert, slot_counts, slot_map = dedup_plan
+         max_m = slot_map.shape[1]
++        n_uniq = uniq_expert.shape[0]
+         u_step = 4 if k_tiles % 4 == 0 else (2 if k_tiles % 2 == 0 else 1)
+         trellis_u32 = mx.contiguous(trellis).view(mx.uint32)
+         inputs = [x2d, trellis_u32, mx.contiguous(svh), uniq_expert, slot_counts, slot_map]
+@@ -1923,7 +1935,7 @@ def exl3_moe_gemv_post_had(
+         (out,) = kernel(
+             inputs=inputs,
+             template=[("T", dtype)],
+-            grid=(n_blocks * 256, slots, 1),
++            grid=(n_blocks * 256, n_uniq, 1),
+             threadgroup=(256, 1, 1),
+             output_shapes=[(slots, out_features)],
+             output_dtypes=[dtype],
+@@ -2743,17 +2755,25 @@ def _get_moe_gate_up_swiglu_prehad_dedup_kernel(
+                 f"            float2 a0_{r} = float2(0.0f), a1_{r} = float2(0.0f), xs_{r} = float2(0.0f);"
+                 for r in range(n_rows)
+             )
+-            load_x = "\n".join(
+-                f"""                    uint kb_{r} = s_slot[{r}] * in_dim + (k_tile + u) * 16u + r0;
+-                    float2 x01_{r} = float2(load_half2({x_var} + kb_{r}));
+-                    float2 x23_{r} = float2(load_half2({x_var} + kb_{r} + 8u));
+-                    xs_{r} += x01_{r} + x23_{r};"""
++            init_h = "\n".join(
++                f"                half2 h0_{r} = half2(0.0h), h1_{r} = half2(0.0h), hxs_{r} = half2(0.0h);"
++                for r in range(n_rows)
++            )
++            inner = "\n".join(
++                f"""                    {{
++                        uint kb = s_slot[{r}] * in_dim + koff;
++                        half2 x01 = load_half2({x_var} + kb);
++                        half2 x23 = load_half2({x_var} + kb + 8u);
++                        hxs_{r} += x01 + x23;
++                        h0_{r} = fma(w01, x01, fma(w23, x23, h0_{r}));
++                        h1_{r} = fma(w45, x01, fma(w67, x23, h1_{r}));
++                    }}"""
++                for r in range(n_rows)
++            )
++            flush_h = "\n".join(
++                f"                a0_{r} += float2(h0_{r}); a1_{r} += float2(h1_{r}); xs_{r} += float2(hxs_{r});"
+                 for r in range(n_rows)
+             )
+-            fma_01 = "\n".join(f"                    a0_{r} = fma(wv, x01_{r}, a0_{r});" for r in range(n_rows))
+-            fma_23 = "\n".join(f"                    a0_{r} = fma(wv, x23_{r}, a0_{r});" for r in range(n_rows))
+-            fma_45 = "\n".join(f"                    a1_{r} = fma(wv, x01_{r}, a1_{r});" for r in range(n_rows))
+-            fma_67 = "\n".join(f"                    a1_{r} = fma(wv, x23_{r}, a1_{r});" for r in range(n_rows))
+             store = "\n".join(
+                 f"""            {{
+                 float xs = xs_{r}.x + xs_{r}.y;
+@@ -2773,20 +2793,19 @@ def _get_moe_gate_up_swiglu_prehad_dedup_kernel(
+             const device uint32_t* ptr = {trellis_var} + tile_offset;
+ {init}
+             for (uint k_tile = 0u; k_tile < k_tiles; k_tile += {u_step}u) {{
++{init_h}
+                 #pragma unroll
+                 for (uint u = 0u; u < {u_step}u; ++u, ptr += 8u * NW) {{
+                     uint32_t w[8];
+                     exl3_extract_w8_dev<BITS, IS_HALF>(ptr, plan, w);
+-{load_x}
+-                    float2 wv = float2(exl3_mul1_raw_2(w[0], w[1]));
+-{fma_01}
+-                    wv = float2(exl3_mul1_raw_2(w[2], w[3]));
+-{fma_23}
+-                    wv = float2(exl3_mul1_raw_2(w[4], w[5]));
+-{fma_45}
+-                    wv = float2(exl3_mul1_raw_2(w[6], w[7]));
+-{fma_67}
++                    half2 w01 = exl3_mul1_raw_2(w[0], w[1]);
++                    half2 w23 = exl3_mul1_raw_2(w[2], w[3]);
++                    half2 w45 = exl3_mul1_raw_2(w[4], w[5]);
++                    half2 w67 = exl3_mul1_raw_2(w[6], w[7]);
++                    uint koff = (k_tile + u) * 16u + r0;
++{inner}
+                 }}
++{flush_h}
+             }}
+ {store}
+         }}
+@@ -3135,8 +3154,10 @@ def exl3_moe_gate_up_swiglu_prehad(
+     if dedup_plan is not None:
+         uniq_expert, slot_counts, slot_map = dedup_plan
+         max_m = slot_map.shape[1]
++        n_uniq = uniq_expert.shape[0]
++        dd_u = 8 if (int(codebook) == 2 and k_tiles % 8 == 0) else u_step
+         kernel = _get_moe_gate_up_swiglu_prehad_dedup_kernel(
+-            spec.bits, spec.is_half, int(codebook), float(swiglu_limit), max_m, u_step
++            spec.bits, spec.is_half, int(codebook), float(swiglu_limit), max_m, dd_u
+         )
+         (act_h,) = kernel(
+             inputs=[
+@@ -3152,7 +3173,7 @@ def exl3_moe_gate_up_swiglu_prehad(
+                 slot_map,
+             ],
+             template=[("T", xh_gate.dtype)],
+-            grid=(n_blocks * 256, slots, 1),
++            grid=(n_blocks * 256, n_uniq, 1),
+             threadgroup=(256, 1, 1),
+             output_shapes=[(slots, out_features)],
+             output_dtypes=[xh_gate.dtype],
+@@ -3897,17 +3918,25 @@ def _get_moe_down_dedup_s1_kernel(
+                 f"acc0_{c} = float2(0.0f), acc1_{c} = float2(0.0f), xs_{c} = float2(0.0f)"
+                 for c in range(c_fixed)
+             )
++            h_decls = ", ".join(
++                f"h0_{c} = half2(0.0h), h1_{c} = half2(0.0h), hxs_{c} = half2(0.0h)"
++                for c in range(c_fixed)
++            )
+             fmas = "\n".join(
+                 f"""                    {{
+                         uint kb = r_slots[{c}] * in_dim + koff;
+-                        float2 x01 = float2(float(x[kb]), float(x[kb + 1u]));
+-                        float2 x23 = float2(float(x[kb + 8u]), float(x[kb + 9u]));
+-                        xs_{c} += x01 + x23;
+-                        acc0_{c} = fma(d01, x01, fma(d23, x23, acc0_{c}));
+-                        acc1_{c} = fma(d45, x01, fma(d67, x23, acc1_{c}));
++                        half2 x01 = load_half2(x + kb);
++                        half2 x23 = load_half2(x + kb + 8u);
++                        hxs_{c} += x01 + x23;
++                        h0_{c} = fma(d01, x01, fma(d23, x23, h0_{c}));
++                        h1_{c} = fma(d45, x01, fma(d67, x23, h1_{c}));
+                     }}"""
+                 for c in range(c_fixed)
+             )
++            h_adds = " ".join(
++                f"acc0_{c} += float2(h0_{c}); acc1_{c} += float2(h1_{c}); xs_{c} += float2(hxs_{c});"
++                for c in range(c_fixed)
++            )
+             fin_exprs = [
+                 f"float xst = xs_{c}.x + xs_{c}.y; float a0 = (acc0_{c}.x + acc0_{c}.y) * 6.9296875f + xst * (-10.3828125f); float a1 = (acc1_{c}.x + acc1_{c}.y) * 6.9296875f + xst * (-10.3828125f);"
+                 for c in range(c_fixed)
+@@ -3916,17 +3945,19 @@ def _get_moe_down_dedup_s1_kernel(
+             float2 {decls};
+             const device uint32_t* ptr = tile_ptr;
+             for (uint kt = 0u; kt < k_tiles; kt += {u_step}u) {{
++                half2 {h_decls};
+                 #pragma unroll
+                 for (uint u = 0u; u < {u_step}u; ++u, ptr += 8u * NW) {{
+                     uint32_t w[8];
+                     exl3_extract_w8_dev<BITS, IS_HALF>(ptr, plan, w);
+-                    float2 d01 = float2(exl3_mul1_raw_2(w[0], w[1]));
+-                    float2 d23 = float2(exl3_mul1_raw_2(w[2], w[3]));
+-                    float2 d45 = float2(exl3_mul1_raw_2(w[4], w[5]));
+-                    float2 d67 = float2(exl3_mul1_raw_2(w[6], w[7]));
++                    half2 d01 = exl3_mul1_raw_2(w[0], w[1]);
++                    half2 d23 = exl3_mul1_raw_2(w[2], w[3]);
++                    half2 d45 = exl3_mul1_raw_2(w[4], w[5]);
++                    half2 d67 = exl3_mul1_raw_2(w[6], w[7]);
+                     uint koff = (kt + u) * 16u + r0;
+ {fmas}
+                 }}
++                {h_adds}
+             }}"""
+         else:
+             decls = ", ".join(
+@@ -3971,37 +4002,20 @@ def _get_moe_down_dedup_s1_kernel(
+                 {h_adds}
+             }}"""
+ 
+-        epilogues = []
++        stores = []
+         for c in range(c_fixed):
+-            epilogues.append(
++            stores.append(
+                 f"""            {{
+                 {fin_exprs[c]}
+                 a0 += simd_shuffle_xor(a0, 1); a0 += simd_shuffle_xor(a0, 2);
+                 a1 += simd_shuffle_xor(a1, 1); a1 += simd_shuffle_xor(a1, 2);
+                 if ((lane & 3u) == 0u) {{
+-                    s_out[sub_n * 16u + c0] = a0;
+-                    s_out[sub_n * 16u + c1] = a1;
+-                }}
+-                threadgroup_barrier(mem_flags::mem_threadgroup);
+-                if (sub_n == 0u) {{
+-                    float v0 = s_out[lane * 4u + 0u];
+-                    float v1 = s_out[lane * 4u + 1u];
+-                    float v2 = s_out[lane * 4u + 2u];
+-                    float v3 = s_out[lane * 4u + 3u];
+-                    fwht_128_simd(v0, v1, v2, v3, lane);
+-                    v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
+-                    {bias_code}
+-                    float w_e = r_w[{c}];
+-                    uint ob = r_slots[{c}] * out_dim + col;
+-                    slot_out[ob + 0u] = T(v0 * w_e);
+-                    slot_out[ob + 1u] = T(v1 * w_e);
+-                    slot_out[ob + 2u] = T(v2 * w_e);
+-                    slot_out[ob + 3u] = T(v3 * w_e);
++                    s_out[{c}][sub_n * 16u + c0] = a0;
++                    s_out[{c}][sub_n * 16u + c1] = a1;
+                 }}
+-                {"" if c == c_fixed - 1 else "threadgroup_barrier(mem_flags::mem_threadgroup);"}
+             }}"""
+             )
+-        return loop_core + "\n" + "\n".join(epilogues)
++        return loop_core + "\n" + "\n".join(stores)
+ 
+     branches = [f"if (cnt == 1u) {{{_emit_down_branch(1)}\n        }}"]
+     for cf in range(2, max_m + 1):
+@@ -4053,16 +4067,31 @@ def _get_moe_down_dedup_s1_kernel(
+         uint c0 = lane >> 2;
+         uint c1 = c0 + 8u;
+         const device uint32_t* tile_ptr = trellis + (((expert * n_blocks + n_block) * k_tiles * 8u) + sub_n) * NW;
+-        threadgroup float s_out[128];
+-
+-        uint sbase = expert * out_dim + col;
+-        float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f, sv3 = 0.0f;
+-        if (sub_n == 0u) {{
+-            sv0 = float(svh[sbase + 0u]); sv1 = float(svh[sbase + 1u]);
+-            sv2 = float(svh[sbase + 2u]); sv3 = float(svh[sbase + 3u]);
+-        }}
++        threadgroup float s_out[MAX_M][128];
+ 
+         {dispatch_code}
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // Parallel warps 0..cnt-1 execute post-Hadamard + svh + routing weight simultaneously!
++        if (sub_n < cnt) {{
++            float v0 = s_out[sub_n][lane * 4u + 0u];
++            float v1 = s_out[sub_n][lane * 4u + 1u];
++            float v2 = s_out[sub_n][lane * 4u + 2u];
++            float v3 = s_out[sub_n][lane * 4u + 3u];
++            fwht_128_simd(v0, v1, v2, v3, lane);
++            uint sbase = expert * out_dim + col;
++            v0 *= float(svh[sbase + 0u]);
++            v1 *= float(svh[sbase + 1u]);
++            v2 *= float(svh[sbase + 2u]);
++            v3 *= float(svh[sbase + 3u]);
++            {bias_code}
++            float w_e = r_w[sub_n];
++            uint ob = r_slots[sub_n] * out_dim + col;
++            slot_out[ob + 0u] = T(v0 * w_e);
++            slot_out[ob + 1u] = T(v1 * w_e);
++            slot_out[ob + 2u] = T(v2 * w_e);
++            slot_out[ob + 3u] = T(v3 * w_e);
++        }}
+     """
+     return mx.fast.metal_kernel(
+         name=f"exl3_moe_down_dedup_sr_s1_b{bits}_h{int(is_half)}_cb{cb}_u{u_step}_m{max_m}_bi{int(has_bias)}",
+@@ -4073,12 +4102,14 @@ def _get_moe_down_dedup_s1_kernel(
+     )
+ 
+ 
+-@lru_cache(maxsize=8)
+-def _get_moe_down_reduce_shared_kernel(top_k: int, out_dim: int, has_shared: bool, is_fp16: bool):
+-    """L2-hot slot_out reduction over top_k + optional shared * sigmoid(shared_gate)."""
++@lru_cache(maxsize=16)
++def _get_moe_down_reduce_shared_kernel(top_k: int, out_dim: int, shared_mode: int, is_fp16: bool):
++    """L2-hot slot_out reduction over top_k + optional shared (mode 0=none, 1=gated, 2=ungated)."""
+     inputs = ["slot_out"]
+-    if has_shared:
++    if shared_mode == 1:
+         inputs.extend(["shared", "shared_gate"])
++    elif shared_mode == 2:
++        inputs.append("shared")
+     if is_fp16:
+         sum_code = f"""
+         const device half4* so4 = (const device half4*)(slot_out + row * {top_k * out_dim}u);
+@@ -4087,15 +4118,18 @@ def _get_moe_down_reduce_shared_kernel(top_k: int, out_dim: int, has_shared: boo
+         for (uint k = 0u; k < {top_k}u; ++k) {{
+             acc += float4(so4[k * {out_dim // 4}u + idx4]);
+         }}"""
+-        sh_code = (
+-            f"""
++        if shared_mode == 1:
++            sh_code = f"""
+         float sg = float(shared_gate[row]);
+         float s_sig = 1.0f / (1.0f + exp(-sg));
+         const device half4* sh4 = (const device half4*)(shared + row * {out_dim}u);
+         acc = fma(float4(sh4[idx4]), s_sig, acc);"""
+-            if has_shared
+-            else ""
+-        )
++        elif shared_mode == 2:
++            sh_code = f"""
++        const device half4* sh4 = (const device half4*)(shared + row * {out_dim}u);
++        acc += float4(sh4[idx4]);"""
++        else:
++            sh_code = ""
+         store_code = f"((device half4*)(out + row * {out_dim}u))[idx4] = half4(acc);"
+     else:
+         sum_code = f"""
+@@ -4106,15 +4140,18 @@ def _get_moe_down_reduce_shared_kernel(top_k: int, out_dim: int, has_shared: boo
+             const device T* sp = slot_out + (row * {top_k}u + k) * {out_dim}u + col;
+             acc += float4(float(sp[0]), float(sp[1]), float(sp[2]), float(sp[3]));
+         }}"""
+-        sh_code = (
+-            f"""
++        if shared_mode == 1:
++            sh_code = f"""
+         float sg = float(shared_gate[row]);
+         float s_sig = 1.0f / (1.0f + exp(-sg));
+         const device T* shp = shared + row * {out_dim}u + col;
+         acc = fma(float4(float(shp[0]), float(shp[1]), float(shp[2]), float(shp[3])), s_sig, acc);"""
+-            if has_shared
+-            else ""
+-        )
++        elif shared_mode == 2:
++            sh_code = f"""
++        const device T* shp = shared + row * {out_dim}u + col;
++        acc += float4(float(shp[0]), float(shp[1]), float(shp[2]), float(shp[3]));"""
++        else:
++            sh_code = ""
+         store_code = f"""
+         device T* op = out + row * {out_dim}u + col;
+         op[0] = T(acc.x); op[1] = T(acc.y); op[2] = T(acc.z); op[3] = T(acc.w);"""
+@@ -4127,7 +4164,7 @@ def _get_moe_down_reduce_shared_kernel(top_k: int, out_dim: int, has_shared: boo
+         {store_code}
+     """
+     return mx.fast.metal_kernel(
+-        name=f"exl3_moe_down_red_tk{top_k}_d{out_dim}_sh{int(has_shared)}_f{int(is_fp16)}",
++        name=f"exl3_moe_down_red_tk{top_k}_d{out_dim}_sm{shared_mode}_f{int(is_fp16)}",
+         input_names=inputs,
+         output_names=["out"],
+         source=source,
+@@ -4236,13 +4273,16 @@ def exl3_moe_down_dedup_weighted_sum(
+     s1_in = [x2d, t_u32, svh, uniq_exp, uniq_slots, uniq_weights]
+     if bias is not None:
+         s1_in.append(bias)
++    max_m = uniq_slots.shape[1]
++    n_uniq = uniq_exp.shape[0]
++    dd_u = 8 if (int(codebook) == 2 and k_tiles % 8 == 0) else u_step
+     k_s1 = _get_moe_down_dedup_s1_kernel(
+-        spec.bits, spec.is_half, int(codebook), u_step, rows, bias is not None
++        spec.bits, spec.is_half, int(codebook), dd_u, max_m, bias is not None
+     )
+     (slot_out,) = k_s1(
+         inputs=s1_in,
+         template=[("T", x.dtype)],
+-        grid=(n_blocks * 256, slots, 1),
++        grid=(n_blocks * 256, n_uniq, 1),
+         threadgroup=(256, 1, 1),
+         output_shapes=[(slots, out_features)],
+         output_dtypes=[x.dtype],
+@@ -4261,13 +4301,20 @@ def exl3_moe_down_dedup_weighted_sum(
+         )
+         return out
+ 
+-    has_shared = shared is not None and shared_gate is not None
+-    r_in = [slot_out]
+-    if has_shared:
+-        assert shared is not None and shared_gate is not None
+-        r_in.append(mx.contiguous(shared.reshape(rows, out_features)))
+-        r_in.append(mx.contiguous(shared_gate.reshape(rows)))
+-    k_red = _get_moe_down_reduce_shared_kernel(top_k, out_features, has_shared, x.dtype == mx.float16)
++    if shared is not None and shared_gate is not None:
++        shared_mode = 1
++        r_in = [
++            slot_out,
++            mx.contiguous(shared.reshape(rows, out_features).astype(x.dtype)),
++            mx.contiguous(shared_gate.reshape(rows)),
++        ]
++    elif shared is not None:
++        shared_mode = 2
++        r_in = [slot_out, mx.contiguous(shared.reshape(rows, out_features).astype(x.dtype))]
++    else:
++        shared_mode = 0
++        r_in = [slot_out]
++    k_red = _get_moe_down_reduce_shared_kernel(top_k, out_features, shared_mode, x.dtype == mx.float16)
+     (out,) = k_red(
+         inputs=r_in,
+         template=[("T", x.dtype)],
+@@ -4684,7 +4731,7 @@ def exl3_dense_gate_up_swiglu_prehad(
+     spec = bitrate_from_trellis_width(packed_u16)
+     rows = xh_gate.shape[0]
+ 
+-    use_multirow = 2 <= rows <= 4
++    use_multirow = 2 <= rows <= 8
+     z_grid = 2 if use_multirow else (rows * 2)
+ 
+     # Pick Split-K so total TGs (n_blocks * split_k * z_grid) saturate all GPU cores
+diff --git a/src/mlx_exl3/nn.py b/src/mlx_exl3/nn.py
+index 345381c11cc55ded9a023f85cc11b9387f0694d1..e9d5b29b413e33fb769f7ecd69d42946d8c57ce6 100644
+--- a/src/mlx_exl3/nn.py
++++ b/src/mlx_exl3/nn.py
+@@ -138,6 +138,29 @@ class EXL3SwitchLinear(nn.Module):
+ 
+         xh = hadamard_128_indexed(x_flat, self["suh"], idx_flat, is_pre=True)
+         bias = self["bias"] if "bias" in self else None
++
++        # Zero-sync static dedup when broadcasting a 1D/singleton-leading group index vector
++        # (e.g. (G,) or (1, G) like DeepSeek-V4.1 o_a_proj self._group_ids) across R in 2..8 rows!
++        dedup_plan = None
++        if (
++            self.block_major
++            and m_dim == 1
++            and indices.ndim >= 1
++            and len(target_batch) >= 2
++            and target_batch[-1] == indices.shape[-1]
++            and indices.size == indices.shape[-1]
++        ):
++            g_cnt = int(indices.shape[-1])
++            r_cnt = int(x_flat.shape[0]) // g_cnt
++            if 2 <= r_cnt <= 8 and g_cnt * r_cnt == int(x_flat.shape[0]):
++                uniq_exp = indices.reshape(-1).astype(mx.uint32)
++                slot_counts = mx.full((g_cnt,), r_cnt, dtype=mx.uint32)
++                slot_map = (
++                    mx.arange(r_cnt, dtype=mx.uint32)[None, :] * g_cnt
++                    + mx.arange(g_cnt, dtype=mx.uint32)[:, None]
++                )
++                dedup_plan = (uniq_exp, slot_counts, slot_map)
++
+         y = exl3_moe_gemv_post_had(
+             xh,
+             self["trellis"],
+@@ -147,6 +170,7 @@ class EXL3SwitchLinear(nn.Module):
+             bias=bias,
+             out_dtype=x.dtype,
+             block_major=self.block_major,
++            dedup_plan=dedup_plan,
+         )
+         return y.reshape(*target_batch, m_dim, self._output_dims)
+ 

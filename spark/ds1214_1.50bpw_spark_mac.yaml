@@ -1,0 +1,14 @@
+# DeepSeek-V4.1-Flash-1214 — 1x DGX Spark (121.7 GiB UMA) + 128 GB Mac Studio
+# Verified via ExLlamaV3 v1.7.2 create_q_strategy_from_recipe against rev 8108c1f4:
+#   - Quantized text linears (550.78B params): 99.85 GiB (1.5417 bpw avg)
+#   - Core text total (+1.69 GiB BF16 embed/norms/router/engram_dense): 101.54 GiB
+#   - + Vision tower (BF16, ~0.90 GiB): 102.44 GiB
+#   - + DSpark MTP (-mb 3, ~4.90 GiB): ~107.34 GiB (leaves ~14.4 GiB on 1x DGX Spark)
+#   - External SSD Engram shards 47-48: 0 GiB GPU RAM (EXL3_SKIP_ENGRAM_COPY=1)
+#   - Zero 1.0 bpw layers; Mia-grade 5.0 bpw dense/shared + 6.0 bpw indexers/compressors/head
+
+layers.*.ffn.experts.*: 1.5
+layers.*.ffn.shared_experts.*: 5.0
+layers.*.attn.*: 5.0
+layers.*.attn.indexer.*: 6.0
+layers.*.attn.compressor.*: 6.0

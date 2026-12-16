@@ -1,0 +1,19 @@
+FROM inkbench/exl3:v169
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TORCH_CUDA_ARCH_LIST="12.1a"
+ENV MAX_JOBS=8
+ENV EXL3_LOAD_ARENA=1
+
+RUN pip uninstall -y exllamav3 || true && \
+    rm -rf /opt/exllamav3 && \
+    git clone --depth 1 --branch v1.7.4 https://github.com/turboderp-org/exllamav3.git /opt/exllamav3 && \
+    cd /opt/exllamav3 && \
+    pip install --no-build-isolation --no-deps -e . && \
+    pip install --no-cache-dir jinja2 hf_transfer
+
+COPY exl3_dsv41_server.py /opt/exl3_dsv41_server.py
+RUN chmod +x /opt/exl3_dsv41_server.py
+
+WORKDIR /opt/exllamav3
+ENTRYPOINT ["python3", "-u", "/opt/exl3_dsv41_server.py"]
