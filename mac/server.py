@@ -215,15 +215,21 @@ def main():
                 t_req_start = time.perf_counter()
                 tok_count = [0]
                 t_first_tok = [None]
+                seen_think_end = [not think_on]
 
                 def _on_tok(tid: int):
                     tok_count[0] += 1
+                    if not seen_think_end[0] and think_end_id is not None and tid == think_end_id:
+                        seen_think_end[0] = True
+                        el = time.perf_counter() - (t_first_tok[0] or t_req_start)
+                        print(f"[gen] </think> at tok={tok_count[0]} dec={tok_count[0]/max(el,1e-6):.2f}tok/s elapsed={time.perf_counter()-t_req_start:.0f}s", flush=True)
                     if t_first_tok[0] is None:
                         t_first_tok[0] = time.perf_counter()
                     elif tok_count[0] % 512 == 0:
                         el = time.perf_counter() - t_first_tok[0]
+                        ph = "HTML" if seen_think_end[0] else "THINK"
                         print(
-                            f"[gen] tok={tok_count[0]} dec={tok_count[0]/max(el,1e-6):.2f}tok/s "
+                            f"[gen] tok={tok_count[0]} phase={ph} dec={tok_count[0]/max(el,1e-6):.2f}tok/s "
                             f"elapsed={time.perf_counter()-t_req_start:.0f}s",
                             flush=True,
                         )

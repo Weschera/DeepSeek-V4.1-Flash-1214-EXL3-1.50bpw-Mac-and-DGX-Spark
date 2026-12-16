@@ -58,8 +58,10 @@ docker run -d --name dsv41-1214-1spark --gpus all --ipc=host --network=host \
 
 ### Measured 1x DGX Spark Results
 - **Decode speed:** **34–38 tok/s** typical (`36.1–37.6 tok/s` sustained at 39K–54K output tokens), **42–49 tok/s** on short/high-accept code & tool calls
-- **Spark-Bench v7.1 (Think OFF, uncapped, 85 scenarios):** **TrueScore `80.7/100`** (`Cap 79 | Ops 86 | Q 79 | Cal 92 | Rel 90 | Eff 100 | Resp 80`, `0.0%` error rate, `Pass@1 90.6%`)
-- **Spark-Bench v7.1 (Think ON + DRY/pres, uncapped):** *in progress — updating upon completion*
+- **Spark-Bench v7.1 (85 scenarios, uncapped 131K, `0.0%` transport errors):**
+  - **Think OFF (`1.50 bpw`, 1x Spark):** **TrueScore `80.7/100`** (`Cap 78.7 | Cal 92.5 | Ops 86.1 | Floor 100% | Pass@1 90.6% | Pass@K 80.0% | Median 4.97s`) — retains **94.6%** of the 2x Spark `2.90 bpw` Think OFF baseline (`85.3/100`) at half the bitrate and half the hardware
+  - **Think ON + DRY/pres (`1.50 bpw`, 1x Spark):** **TrueScore `80.4/100`** (`Cap 77.6 | Cal 96.1 | Ops 37.6 | Floor 85.7% | Pass@1 91.8% | Pass@K 75.3% | Median 28.64s`) — retains **97.0%** of the 2x Spark `2.90 bpw` Think ON baseline (`82.9/100`), with strong gains in `instruction 100%`, `code 89.0%`, `tool_use 87.1%`, and `calibration 96.1%`
+  - **Honest negatives:** With Think ON uncapped, several long-generation and heavy-reasoning scenarios (`AG-04`, `LG-01`, `LG-03`, `VIS-04`) hit the 1800s wall timeout or ran long (`long_context 57.9%`, `long_gen 55.8%`), pulling Think ON slightly below Think OFF on overall TrueScore despite higher `Pass@1` (`91.8%` vs `90.6%`). For fast day-to-day agentic/coding work on 1x Spark, **Think OFF** delivers `80.7/100` at 4.97s median turn latency; for complex single-shot coding/instruction tasks, **Think ON + DRY/pres** raises `Pass@1` to `91.8%` and `instruction` to `100%`.
 
 ---
 
