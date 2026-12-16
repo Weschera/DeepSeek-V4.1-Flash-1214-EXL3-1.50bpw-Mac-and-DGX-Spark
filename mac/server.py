@@ -189,7 +189,7 @@ def main():
             max_new = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
             temp = float(body.get("temperature", 0.0))
             top_p = float(body.get("top_p", 0.95))
-            top_k = int(body.get("top_k", 0))
+            top_k = int(body.get("top_k", 20))
             default_pp = args.default_think_pres_p if think_on else args.default_pres_p
             gen_kw = dict(
                 max_new_tokens=max_new,

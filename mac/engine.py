@@ -858,6 +858,14 @@ class DeepSeek1214MacEngine:
         self.cfg = raw_cfg["text_config"]
         self.args = d.ModelArgs.from_dict(dict(self.cfg, engram_layer_ids=()))
         self.tok = Tokenizer.from_file(str(self.pack_dir / "tokenizer.json"))
+        # Standard ExLlamaV3 DRY sequence breakers (prevents penalizing URLs, code punctuation, newlines)
+        self._dry_breakers: set[int] = set()
+        for _ch in ("\n", ":", "\"", "*", "/", ".", "`", "(", ")", "[", "]", "{", "}", ";", ","):
+            for _s in (_ch, " " + _ch):
+                _ids = self.tok.encode(_s, add_special_tokens=False).ids
+                if len(_ids) == 1:
+                    self._dry_breakers.add(int(_ids[0]))
+        self._think_end_id = self.tok.token_to_id("</think>")
         self.vocab_table = build_compressed_vocab(self.tok, self.cfg["engram_compressed_vocab_size"])
         self.engram_store = Q4EngramStore(self.engram_dir, self.cfg)
         self.expert_stats = Counter()
@@ -1212,7 +1220,9 @@ class DeepSeek1214MacEngine:
         def apply_penalties_np(lg_np: np.ndarray, hist: list[int]) -> np.ndarray:
             if not hist:
                 return lg_np
-            if presence_penalty > 0.0:
+            # Drop thinking presence penalty once </think> is emitted so code/HTML is never distorted
+            in_code = (self._think_end_id is not None) and (self._think_end_id in hist)
+            if presence_penalty > 0.0 and not in_code:
                 win = rep_sustain_range + rep_decay_range
                 tail = hist[-win:] if win > 0 else hist
                 n_tail = len(tail)
@@ -1232,25 +1242,28 @@ class DeepSeek1214MacEngine:
                 tail = hist[-dry_range:] if dry_range > 0 else hist
                 n = len(tail)
                 last_tok = tail[-1]
-                max_match: dict[int, int] = {}
-                # Scan recent occurrences of last_tok to find longest matching suffix
-                for i in range(n - 2, -1, -1):
-                    if tail[i] != last_tok:
-                        continue
-                    nxt = tail[i + 1]
-                    mlen = 1
-                    j = i - 1
-                    k = n - 2
-                    while j >= 0 and k >= 0 and tail[j] == tail[k] and mlen < 32:
-                        mlen += 1
-                        j -= 1
-                        k -= 1
-                    if mlen >= dry_allowed_length:
-                        prev = max_match.get(nxt, 0)
-                        if mlen > prev:
-                            max_match[nxt] = mlen
-                for nxt, mlen in max_match.items():
-                    lg_np[nxt] -= dry_multiplier * (dry_base ** (mlen - dry_allowed_length))
+                if last_tok not in self._dry_breakers:
+                    max_match: dict[int, int] = {}
+                    # Scan recent occurrences of last_tok to find longest matching suffix (stopping at sequence breakers)
+                    for i in range(n - 2, -1, -1):
+                        if tail[i] != last_tok:
+                            continue
+                        nxt = tail[i + 1]
+                        if nxt in self._dry_breakers:
+                            continue
+                        mlen = 1
+                        j = i - 1
+                        k = n - 2
+                        while j >= 0 and k >= 0 and tail[j] == tail[k] and tail[k] not in self._dry_breakers and mlen < 32:
+                            mlen += 1
+                            j -= 1
+                            k -= 1
+                        if mlen >= dry_allowed_length:
+                            prev = max_match.get(nxt, 0)
+                            if mlen > prev:
+                                max_match[nxt] = mlen
+                    for nxt, mlen in max_match.items():
+                        lg_np[nxt] -= dry_multiplier * (dry_base ** (mlen - dry_allowed_length))
             return lg_np
 
         def target_probs_np(lg: mx.array, hist: list[int]) -> tuple[np.ndarray, np.ndarray]:
