@@ -12,6 +12,7 @@ for all 40 backbone layers and 3 DSpark MTP layers.
 """
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 import mlx.core as mx

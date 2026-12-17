@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""GPU-accelerated nonlinear-refit Q4 converter for DeepSeek-V4.1-Flash-1214 Engram tables.
+"""CUDA or CPU nonlinear-refit Q4 converter for DeepSeek-V4.1-Flash-1214 Engram tables.
 
-Reads local FP8+E8M0 safetensors shards (model-00047/48-of-00048.safetensors) on DGX Spark
+Reads local FP8+E8M0 safetensors shards (model-00047/48-of-00048.safetensors) on local SSD
 and writes 1M-row 144-byte/row Q4 binary shards (L1.q4/*.bin, L14.q4/*.bin, ~103 GiB total)
 using the exact verified 16-level codebook from ds41-full/engram4.py.
 Resumable per 1M-row shard with atomic temp->rename + SHA256 receipt.
@@ -31,11 +31,11 @@ def read_st_header(path: Path):
 
 
 @torch.no_grad()
-def encode_chunk_gpu(w_u8: np.ndarray, s_u8: np.ndarray, ref: torch.Tensor, mids: torch.Tensor) -> bytes:
+def encode_chunk(w_u8: np.ndarray, s_u8: np.ndarray, ref: torch.Tensor, mids: torch.Tensor) -> bytes:
     """Encode N rows (N x 256 FP8 E4M3 + N x 8 E8M0 scale) -> N x 144 bytes Q4."""
     n = w_u8.shape[0]
-    wt = torch.from_numpy(w_u8).to(device="cuda", non_blocking=False)
-    st = torch.from_numpy(s_u8).to(device="cuda", non_blocking=False)
+    wt = torch.from_numpy(w_u8).to(device=ref.device)
+    st = torch.from_numpy(s_u8).to(device=ref.device)
     # Dequant FP8 E4M3 * 2^(e8m0 - 127)
     x = wt.view(torch.float8_e4m3fn).float().reshape(n * 8, 32)
     sc_in = torch.exp2(st.float().reshape(n * 8, 1) - 127.0)
@@ -79,7 +79,7 @@ def convert_layer(shard_path: Path, layer_id: int, out_root: Path, chunk_rows: i
     receipt_path = out_root / f"L{layer_id}.q4.receipt.json"
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {"layer": layer_id, "rows": n_rows, "shards": {}}
 
-    ref = torch.tensor(LEVELS_NP, device="cuda", dtype=torch.float32)
+    ref = torch.tensor(LEVELS_NP, device="cuda" if torch.cuda.is_available() else "cpu", dtype=torch.float32)
     mids = (ref[1:] + ref[:-1]) * 0.5
 
     t0 = time.time()
@@ -101,13 +101,16 @@ def convert_layer(shard_path: Path, layer_id: int, out_root: Path, chunk_rows: i
                     row_idx = start + off
                     wb = os.pread(fd, cur * 256, w_off + row_idx * 256)
                     sb = os.pread(fd, cur * 8, s_off + row_idx * 8)
-                    w_arr = np.frombuffer(wb, dtype=np.uint8).reshape(cur, 256)
-                    s_arr = np.frombuffer(sb, dtype=np.uint8).reshape(cur, 8)
-                    blob = encode_chunk_gpu(w_arr, s_arr, ref, mids)
+                    w_arr = np.frombuffer(wb, dtype=np.uint8).copy().reshape(cur, 256)
+                    s_arr = np.frombuffer(sb, dtype=np.uint8).copy().reshape(cur, 8)
+                    blob = encode_chunk(w_arr, s_arr, ref, mids)
                     fout.write(blob)
                     h.update(blob)
             os.replace(tmp, dst)
             receipt["shards"][fname] = {"rows": cnt, "sha256": h.hexdigest()}
+            receipt_tmp = receipt_path.with_suffix(".tmp")
+            receipt_tmp.write_text(json.dumps(receipt, indent=2))
+            os.replace(receipt_tmp, receipt_path)
             done = start + cnt
             if (start // shard_rows) % 25 == 0 or done == n_rows:
                 dt = time.time() - t0
@@ -120,7 +123,6 @@ def convert_layer(shard_path: Path, layer_id: int, out_root: Path, chunk_rows: i
     finally:
         os.close(fd)
 
-    receipt_path.write_text(json.dumps(receipt, indent=2))
     print(f"[L{layer_id}] DONE {n_rows:,} rows in {time.time()-t0:.1f}s", flush=True)
 
 

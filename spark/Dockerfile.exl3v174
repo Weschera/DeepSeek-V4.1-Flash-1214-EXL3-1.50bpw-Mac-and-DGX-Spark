@@ -1,4 +1,5 @@
-FROM inkbench/exl3:v169
+ARG BASE=nvcr.io/nvidia/pytorch:26.07-py3
+FROM ${BASE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV TORCH_CUDA_ARCH_LIST="12.1a"
@@ -9,7 +10,7 @@ RUN pip uninstall -y exllamav3 || true && \
     rm -rf /opt/exllamav3 && \
     git clone --depth 1 --branch v1.7.4 https://github.com/turboderp-org/exllamav3.git /opt/exllamav3 && \
     cd /opt/exllamav3 && \
-    pip install --no-build-isolation --no-deps -e . && \
+    pip install --no-cache-dir -r requirements.txt && pip install --no-build-isolation --no-deps -e . && \
     pip install --no-cache-dir jinja2 hf_transfer
 
 COPY exl3_dsv41_server.py /opt/exl3_dsv41_server.py
